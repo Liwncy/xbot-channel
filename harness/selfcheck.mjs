@@ -1,5 +1,6 @@
 // node selfcheck.mjs  —— 只测不依赖 dsh 的纯函数
 import assert from 'node:assert/strict'
+import { ChatReplies } from './lib/chat-replies.js'
 import { parseInbound, modelText } from './lib/inbound.js'
 import { composeMemory, emptyMemoryCache, MemoryBook, needsMemoryFetch, projectMemory, takeMemoryFetch } from './lib/memory.js'
 import { backoffMs, SeenIds, toMailboxUrl } from './lib/mailbox.js'
@@ -176,6 +177,49 @@ assert.equal(isRetryableOutboundStatus(401), false)
   )
   assert.equal(ids.length, 2)
   assert.ok(ids[0] && ids[0] === ids[1], '重试必须带同一个 outboundId')
+}
+
+{
+  const sent = []
+  const errors = []
+  const replies = new ChatReplies((error) => errors.push(error))
+  const gate = Promise.withResolvers()
+  function inbound(id) {
+    replies.track({ id }, async (text) => {
+      await gate.promise
+      const cleaned = cleanReply(text)
+      if (cleaned) sent.push([id, cleaned])
+    })
+    replies.observe({ type: 'user/message', data: { id } })
+  }
+  function assistant(text, { interrupted = false, tool = false } = {}) {
+    const content = [{ type: 'thinking', thinking: '想法' }, { type: 'text', text }]
+    if (tool) content.push({ type: 'tool-call' })
+    replies.observe({ type: 'assistant/message', data: { message: { content }, interrupted } })
+  }
+  function end(kind) {
+    replies.observe({ type: 'turn/end', data: { reason: { kind } } })
+  }
+
+  inbound('a')
+  assistant('准备查', { tool: true })
+  assistant('第一条的结果')
+  inbound('b')
+  assistant('NO_REPLY')
+  end('completed')
+  inbound('c')
+  assistant('只写了一半', { interrupted: true })
+  end('aborted')
+  replies.observe({ type: 'user/message', data: { id: 'child-result' } })
+  assistant('后来补上的结果')
+  end('completed')
+  inbound('d')
+  assistant('工具直接结束了', { tool: true })
+  end('completed')
+  gate.resolve()
+  await replies.sending
+  assert.deepEqual(errors, [])
+  assert.deepEqual(sent, [['a', '第一条的结果'], ['c', '后来补上的结果'], ['d', '工具直接结束了']])
 }
 
 console.log('✓ harness channel')

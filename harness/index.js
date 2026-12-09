@@ -81,35 +81,49 @@ export function apply(ctx, config) {
       }
       const mustReply = parsed.source === 'private' || parsed.addressed !== false
 
-      let reply = ''
-      try {
-        reply = cleanReply(await chats.ask(parsed.chatId, modelText(parsed), {
-          logSessionId: parsed.logSessionId,
-          roomRev: parsed.roomRev,
-          speakerId: parsed.from,
-          speakerRev: parsed.speakerRev,
-        }))
-      } catch (error) {
-        log.warn(`[xbot] 这一轮没跑成 (${parsed.chatId}): ${error.message}`)
-        if (!mustReply) return
-        reply = FAILURE_REPLY
-      }
-      if (!reply) return
-      try {
-        reply = await publishLocalImages(reply, {
+      const deliver = async (text) => {
+        const cleaned = cleanReply(text)
+        if (!cleaned) return
+        const published = await publishLocalImages(cleaned, {
           root: config.mediaRoot || process.cwd(),
           phoneHost: config.phoneHost || '',
           log,
         })
-        await postText(target, route, reply)
+        if (!published) return
+        const receipt = await postText(target, route, published)
+        log.info(`[xbot] 出站确认 (messageId=${parsed.messageId}, sentCount=${receipt.sentCount})`)
+      }
+      const reportFailure = async (error) => {
+        log.warn(`[xbot] 这一轮没跑成 (${parsed.chatId}): ${error.message}`)
+        if (!mustReply) return
+        try {
+          await deliver(FAILURE_REPLY)
+        } catch (sendError) {
+          log.warn(`[xbot] 回复没送出去 (${parsed.chatId}): ${sendError.message}`)
+        }
+      }
+      try {
+        await chats.ask(parsed.chatId, modelText(parsed), {
+          logSessionId: parsed.logSessionId,
+          roomRev: parsed.roomRev,
+          speakerId: parsed.from,
+          speakerRev: parsed.speakerRev,
+          onReply: (text) => deliver(text).catch(reportFailure),
+        })
       } catch (error) {
-        log.warn(`[xbot] 回复没送出去 (${parsed.chatId}): ${error.message}`)
+        await reportFailure(error)
       }
     }
 
     // 同级插件并发挂载，等整个应用组好再开始收消息，免得 agent 缺工具
     void (async () => {
       await ctx.get('loader')?.await()
+      if (stopped) return
+      try {
+        await chats.adoptWorkspace()
+      } catch (error) {
+        log.warn(`[xbot] 会话归组没做成: ${error.message}`)
+      }
       if (stopped) return
       client = new MailboxClient({
         baseUrl: config.xchatbotApiBaseUrl,
