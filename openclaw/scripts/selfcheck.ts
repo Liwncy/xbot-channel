@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import { parseXbotInboundParams } from '../src/inbound.ts';
+import { observeXbotYieldResult } from '../src/yield-ack.ts';
+import { dispatchXbotInbound, parseXbotInboundParams } from '../src/inbound.ts';
+import type { dispatchOpenClawReplyWithBufferedBlockDispatcher } from '../src/runtime.ts';
 import {
+  buildExplicitTarget,
   isRetryableOutboundStatus,
   looksLikeToolDraft,
   mapOpenClawPayloadToReplies,
   normalizeOutboundText,
   postOutboundWithRetry,
+  resolveOutboundRoute,
 } from '../src/outbound.ts';
 import { createMediaDedupe, MEDIA_DEDUPE_WINDOW_MS } from '../src/media-dedupe.ts';
 import { isLocalImagePath, localizeReplies, UPLOAD_FAILED_LINE } from '../src/media.ts';
@@ -54,11 +58,114 @@ import {
   assert.equal(parsed.route.platform, 'web');
   assert.equal(parsed.route.groupId, '123@chatroom');
   assert.equal(parsed.mediaKind, 'image');
+  assert.equal(buildExplicitTarget(parsed.route), 'web:group:123@chatroom');
 }
 
 assert.throws(() => parseXbotInboundParams({ source: 'private', from: 'wxid_a', platform: 'golem' }));
 assert.throws(() => parseXbotInboundParams({ messageId: '3', source: 'private', from: 'wxid_a' }));
+{
+  const stored = {
+    accountId: 'default',
+    to: 'web:group:123@chatroom',
+    route: {
+      kind: 'group' as const,
+      platform: 'web',
+      to: '123@chatroom',
+      groupId: '123@chatroom',
+      userId: 'wxid_a',
+    },
+  };
+  const matched = resolveOutboundRoute('123@chatroom', [['agent:main:xbot:group:123@chatroom', stored]]);
+  assert.equal(matched?.platform, 'web');
+  assert.equal(matched?.userId, 'wxid_a');
+  const sessionHit = resolveOutboundRoute(
+    'agent:main:xbot:group:123@chatroom',
+    [['agent:main:xbot:group:123@chatroom', stored]],
+  );
+  assert.equal(sessionHit?.platform, 'web');
+  const fallback = resolveOutboundRoute('56154027594@chatroom');
+  assert.equal(fallback?.platform, 'golem');
+  assert.equal(fallback?.groupId, '56154027594@chatroom');
+}
 console.log('✓ inbound parse');
+
+{
+  const sent: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), 'https://xbot.test/openclaw/outbound');
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.messageId, 'weather');
+    assert.equal(body.roomId, 'room');
+    sent.push(...body.replies.map((reply: { content: string }) => reply.content));
+    return Response.json({ ok: true, sentCount: 1 });
+  };
+  try {
+    const acknowledgment = '给你做张自然光人像。';
+    for (const scenario of ['block', 'preamble', 'yield', 'native-yield', 'failed-yield']) {
+      sent.length = 0;
+      const dispatch = async ({ dispatcherOptions: { deliver }, replyOptions }: Parameters<typeof dispatchOpenClawReplyWithBufferedBlockDispatcher>[1]) => {
+        assert.equal(replyOptions?.disableBlockStreaming, false);
+        if (scenario.includes('yield')) {
+          await deliver({ text: '给你挑张人像。' }, { kind: 'block' });
+          const runId = replyOptions?.runId;
+          assert.ok(runId);
+          const hook = (sessionKey: string, status: string, text: string) => observeXbotYieldResult({
+            toolName: 'sessions_yield', result: { details: { status, acknowledgment: text } },
+          }, { runId, sessionKey });
+          hook('weather:child', 'yielded', '另一会话的内容');
+          hook('weather', scenario === 'failed-yield' ? 'error' : 'yielded', acknowledgment);
+          if (scenario === 'native-yield') await deliver({ text: acknowledgment }, { kind: 'final' });
+          return;
+        }
+        const preamble = scenario === 'preamble';
+        if (preamble) {
+          assert.equal(replyOptions?.commentaryProgressEnabled, true);
+          for (const text of ['我查下', '我查下潍坊现在几度。']) {
+            await replyOptions?.onItemEvent?.({ kind: 'preamble', itemId: '1', progressText: text });
+          }
+          await replyOptions?.onToolStart?.();
+        } else {
+          await deliver({ text: '我查下潍坊现在几度。' }, { kind: 'block' });
+        }
+        await deliver({ text: '思考过程', isReasoning: true }, { kind: 'block' });
+        await deliver({ text: '处理中', isStatusNotice: true }, { kind: 'block' });
+        await deliver({ text: 'NO_REPLY' }, { kind: 'block' });
+        await deliver({ text: '工具查询原文' }, { kind: 'tool' });
+        assert.deepEqual(sent, ['我查下潍坊现在几度。']);
+        const middle = '预报找到了，我再看看实时气温。';
+        if (preamble) {
+          await replyOptions?.onItemEvent?.({ kind: 'preamble', itemId: '2', progressText: middle });
+          await replyOptions?.onToolStart?.();
+        } else {
+          await deliver({ text: middle }, { kind: 'block' });
+        }
+        assert.deepEqual(sent, ['我查下潍坊现在几度。', middle]);
+        await deliver({ text: '潍坊今天最高 2℃。' }, { kind: 'final' });
+      };
+      const api = { runtime: { channel: {
+        inbound: {
+          buildContext: () => ({}),
+          run: async ({ adapter }: { adapter: { resolveTurn(): { runDispatch(): Promise<unknown> } } }) => {
+            await adapter.resolveTurn().runDispatch();
+            return { dispatched: true };
+          },
+        },
+        reply: { dispatchReplyWithBufferedBlockDispatcher: dispatch },
+      } } } as unknown as Parameters<typeof dispatchXbotInbound>[0]['api'];
+      await dispatchXbotInbound({ api, cfg: { channels: { xbot: { xchatbotApiBaseUrl: 'https://xbot.test', xchatbotToken: 'test' } } },
+        parsed: parseXbotInboundParams({ messageId: 'weather', platform: 'golem', source: 'group', roomId: 'room', from: 'user', content: '查天气' }),
+        resolvedRouteOverride: { sessionKey: 'weather' },
+      });
+      if (scenario === 'failed-yield') assert.deepEqual(sent, ['给你挑张人像。']);
+      else if (scenario.includes('yield')) assert.deepEqual(sent, ['给你挑张人像。', acknowledgment]);
+      else assert.deepEqual(sent, ['我查下潍坊现在几度。', '预报找到了，我再看看实时气温。', '潍坊今天最高 2℃。']);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+console.log('✓ assistant text before tools and final result');
 
 {
   const replies = mapOpenClawPayloadToReplies({

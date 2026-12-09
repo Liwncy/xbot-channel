@@ -28,9 +28,16 @@ import {
 } from './config.ts';
 import { dispatchXbotInbound, parseXbotInboundParams, type XbotInboundDispatchResult } from './inbound.ts';
 import { isContextOverflowError, OVERFLOW_RETRY_REPLY, resetXbotSession } from './overflow.ts';
-import { buildExplicitTarget, parseExplicitTarget, sendXbotMedia, sendXbotText } from './outbound.ts';
+import {
+  buildExplicitTarget,
+  parseExplicitTarget,
+  resolveOutboundRoute,
+  sendXbotMedia,
+  sendXbotText,
+} from './outbound.ts';
 import { resolveOpenClawAgentRoute } from './runtime.ts';
 import { XbotMailboxClient } from './ws-client.ts';
+import { observeXbotYieldResult } from './yield-ack.ts';
 
 function asString(v: unknown, fallback = ''): string {
   if (typeof v === 'string') return v;
@@ -148,7 +155,7 @@ export class XbotBridge {
       if (result.sessionKey) {
         this.replyTargets.set(result.sessionKey, {
           accountId: parsed.accountId,
-          to: parsed.route.to,
+          to: buildExplicitTarget(parsed.route),
           route: parsed.route,
           replyToMessageId: parsed.messageId,
         });
@@ -253,13 +260,16 @@ export class XbotBridge {
     };
   }
 
-  channelSendText = async (ctx: { accountId?: string | null; to?: string; text?: string }) =>
-    sendXbotText({
+  channelSendText = async (ctx: { accountId?: string | null; to?: string; text?: string }) => {
+    const to = asString(ctx.to);
+    return sendXbotText({
       cfg: this.cfg(),
       accountId: ctx.accountId,
-      to: asString(ctx.to),
+      to,
       text: asString(ctx.text),
+      route: resolveOutboundRoute(to, this.replyTargets, asString(ctx.accountId)),
     });
+  };
 
   channelSendMedia = async (ctx: {
     accountId?: string | null;
@@ -271,18 +281,22 @@ export class XbotBridge {
     type?: string;
     audioAsVoice?: boolean;
     asVoice?: boolean;
-  }) => sendXbotMedia({
-    cfg: this.cfg(),
-    accountId: ctx.accountId,
-    to: asString(ctx.to),
-    text: asString(ctx.text),
-    mediaUrl: asString(ctx.mediaUrl),
-    mimeType: asString(ctx.mimeType) || undefined,
-    fileName: asString(ctx.fileName) || undefined,
-    type: asString(ctx.type) || undefined,
-    audioAsVoice: ctx.audioAsVoice === true,
-    asVoice: ctx.asVoice === true,
-  });
+  }) => {
+    const to = asString(ctx.to);
+    return sendXbotMedia({
+      cfg: this.cfg(),
+      accountId: ctx.accountId,
+      to,
+      text: asString(ctx.text),
+      mediaUrl: asString(ctx.mediaUrl),
+      mimeType: asString(ctx.mimeType) || undefined,
+      fileName: asString(ctx.fileName) || undefined,
+      type: asString(ctx.type) || undefined,
+      audioAsVoice: ctx.audioAsVoice === true,
+      asVoice: ctx.asVoice === true,
+      route: resolveOutboundRoute(to, this.replyTargets, asString(ctx.accountId)),
+    });
+  };
 
   resolveRouteBySession = (raw: string, accountId: string) => {
     const target = this.replyTargets.get(raw.trim());
@@ -621,6 +635,7 @@ export function registerXbotPlugin(api: OpenClawPluginApi): void {
   const bridge = runtime.bridge;
 
   if (!runtime.serviceRegistered) {
+    api.on('after_tool_call', observeXbotYieldResult);
     api.registerService({
       id: 'xbot-bridge-service',
       start: async () => {

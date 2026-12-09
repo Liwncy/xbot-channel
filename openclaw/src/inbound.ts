@@ -19,8 +19,9 @@ import {
   type OpenClawReplyDispatcherPayload,
 } from './runtime.ts';
 import { isAgentErrorNotice } from './error-notice.ts';
+import { withXbotYieldAcknowledgment } from './yield-ack.ts';
 import { isContextOverflowAlreadyReset, isContextOverflowNotice } from './overflow.ts';
-import { mapOpenClawPayloadToReplies, resolveOutboundReceiver, sendReplies } from './outbound.ts';
+import { buildExplicitTarget, mapOpenClawPayloadToReplies, resolveOutboundReceiver, sendReplies } from './outbound.ts';
 
 function asString(v: unknown, fallback = ''): string {
   if (typeof v === 'string') return v;
@@ -92,9 +93,9 @@ export function parseXbotInboundParams(params: unknown): ParsedXbotInbound {
 }
 
 function shouldDeliver(payload: OpenClawReplyDispatcherPayload, info?: OpenClawReplyDispatchInfo): boolean {
+  if (payload.isReasoning || payload.isStatusNotice || payload.isCompactionNotice || payload.isFallbackNotice) return false;
   const hasMedia = Boolean(asString(payload.mediaUrl) || payload.mediaUrls?.some((item) => asString(item)));
-  if (hasMedia) return true;
-  return info?.kind === 'final' || info?.kind == null;
+  return info?.kind !== 'tool' || hasMedia;
 }
 
 export type XbotInboundDispatchResult = {
@@ -133,6 +134,8 @@ export async function dispatchXbotInbound(args: {
 
   const storePath = resolveXbotInboundSessionStorePath({ agentId });
   const canonicalTo = resolveOutboundReceiver(parsed.route);
+  // 后续回合只认这个地址。不带 platform 的房间号，完成回复发不出去。
+  const explicitTo = buildExplicitTarget(parsed.route);
   const body = formatOpenClawAgentEnvelope(api, {
     channel: 'Xbot',
     from: parsed.senderName || parsed.senderId,
@@ -208,8 +211,8 @@ export async function dispatchXbotInbound(args: {
       mainSessionKey: resolvedRoute.mainSessionKey,
     },
     reply: {
-      to: canonicalTo,
-      originatingTo: canonicalTo,
+      to: explicitTo,
+      originatingTo: explicitTo,
       replyToId: parsed.messageId,
     },
     message: {
@@ -229,13 +232,13 @@ export async function dispatchXbotInbound(args: {
     },
     extra: {
       OriginatingChannel: CHANNEL_ID,
-      OriginatingTo: canonicalTo,
+      OriginatingTo: explicitTo,
     },
   })) as OpenClawChannelRuntimeContext;
 
   const replyTarget: XbotReplyTarget = {
     accountId: parsed.accountId,
-    to: canonicalTo,
+    to: explicitTo,
     route: parsed.route,
     replyToMessageId: parsed.messageId,
   };
@@ -247,6 +250,42 @@ export async function dispatchXbotInbound(args: {
     overflowNotice = true;
     if (isContextOverflowAlreadyReset(text)) overflowAlreadyReset = true;
     api.logger?.warn?.(`[xbot] swallowed context overflow notice for ${sessionKey}`);
+  };
+
+  const deliveredTexts = new Set<string>();
+  const sendVisibleReplies = async (replies: ReturnType<typeof mapOpenClawPayloadToReplies>) => {
+    if (!replies.length) return;
+    const result = await sendReplies({
+      cfg,
+      route: replyTarget.route,
+      replies,
+      replyToMessageId: replyTarget.replyToMessageId,
+      onWarn: (message) => api.logger?.warn?.(message),
+    });
+    if (result.sentCount > 0) {
+      for (const reply of replies) if (reply.type === 'text') deliveredTexts.add(reply.content.trim());
+    }
+  };
+  const deliverYieldAcknowledgment = async (text: string) => {
+    await flushPreamble(text);
+    if (isContextOverflowNotice(text) || isAgentErrorNotice(text)) return;
+    const replies = mapOpenClawPayloadToReplies({ text });
+    if (replies.some((reply) => reply.type === 'text' && deliveredTexts.has(reply.content.trim()))) return;
+    await sendVisibleReplies(replies);
+  };
+
+  // 部分后端把工具前的开场白作为同一条 preamble 的多次更新传来。
+  // 在工具开始或下一段正文到达时，只发送最后一份。
+  let preamble: { itemId?: string; text: string } | undefined;
+  const flushPreamble = async (nextText?: string) => {
+    const text = preamble?.text.trim();
+    preamble = undefined;
+    if (!text || text === nextText?.trim() || isContextOverflowNotice(text) || isAgentErrorNotice(text)) return;
+    try {
+      await sendVisibleReplies(mapOpenClawPayloadToReplies({ text }));
+    } catch (error) {
+      api.logger?.warn?.(`[xbot] preamble delivery failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   };
 
   const runResult = (await inboundRuntime.run({
@@ -273,7 +312,7 @@ export async function dispatchXbotInbound(args: {
         record: {
           updateLastRoute: {
             channel: CHANNEL_ID,
-            to: canonicalTo,
+            to: explicitTo,
             accountId: parsed.accountId,
             sessionKey,
           },
@@ -283,7 +322,7 @@ export async function dispatchXbotInbound(args: {
             );
           },
         },
-        runDispatch: async () => dispatchOpenClawReplyWithBufferedBlockDispatcher(api, {
+        runDispatch: () => withXbotYieldAcknowledgment(sessionKey, (runOptions) => dispatchOpenClawReplyWithBufferedBlockDispatcher(api, {
           ctx: ctxPayload,
           cfg,
           dispatcherOptions: {
@@ -297,6 +336,7 @@ export async function dispatchXbotInbound(args: {
                 return;
               }
               if (!shouldDeliver(payload, info)) return;
+              await flushPreamble(payload.text);
               const replies = mapOpenClawPayloadToReplies(payload);
               if (replies.some((reply) => reply.type === 'text' && isAgentErrorNotice(reply.content))) {
                 api.logger?.warn?.('[xbot] swallowed agent error notice (mapped reply)');
@@ -309,14 +349,7 @@ export async function dispatchXbotInbound(args: {
                 markOverflow(overflowReply.content);
                 return;
               }
-              if (replies.length === 0) return;
-              await sendReplies({
-                cfg,
-                route: replyTarget.route,
-                replies,
-                replyToMessageId: replyTarget.replyToMessageId,
-                onWarn: (message) => api.logger?.warn?.(message),
-              });
+              await sendVisibleReplies(replies);
             },
             onError: (err: unknown) => {
               api.logger?.error?.(
@@ -325,9 +358,17 @@ export async function dispatchXbotInbound(args: {
             },
           },
           replyOptions: {
-            disableBlockStreaming: true,
+            ...runOptions,
+            disableBlockStreaming: false,
+            commentaryProgressEnabled: true,
+            suppressDefaultToolProgressMessages: true,
+            onItemEvent: async (item) => {
+              if (item.kind !== 'preamble' || item.itemId !== preamble?.itemId) await flushPreamble();
+              if (item.kind === 'preamble') preamble = { itemId: item.itemId, text: item.progressText ?? '' };
+            },
+            onToolStart: () => flushPreamble(),
           },
-        }),
+        }), deliverYieldAcknowledgment),
       }),
     },
   })) as {

@@ -18,6 +18,10 @@ export type OpenClawReplyDispatcherPayload = {
   fileName?: string;
   type?: string;
   kind?: string;
+  isReasoning?: boolean;
+  isStatusNotice?: boolean;
+  isCompactionNotice?: boolean;
+  isFallbackNotice?: boolean;
 };
 
 export type OpenClawReplyDispatchInfo = { kind?: 'tool' | 'block' | 'final' };
@@ -107,7 +111,13 @@ export async function dispatchOpenClawReplyWithBufferedBlockDispatcher(
       onError?: (err: unknown) => void;
     };
     replyOptions?: {
+      runId?: string;
+      onAgentRunStart?: (id: string) => void;
       disableBlockStreaming?: boolean;
+      commentaryProgressEnabled?: boolean;
+      suppressDefaultToolProgressMessages?: boolean;
+      onItemEvent?: (item: { kind?: string; itemId?: string; progressText?: string }) => Promise<void>;
+      onToolStart?: () => Promise<void>;
       shouldEmitToolResult?: () => boolean;
     };
   },

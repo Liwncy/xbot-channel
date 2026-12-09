@@ -8,6 +8,7 @@ import {
   resolveXchatbotApiBaseUrl,
   resolveXchatbotToken,
   type XbotChannelConfigRoot,
+  type XbotReplyTarget,
   type XbotRoute,
   type XchatbotReply,
 } from './config.ts';
@@ -320,7 +321,48 @@ function emptySendResult(): XbotSendResult {
   };
 }
 
+function deliveryId(raw: string): string {
+  const room = raw.match(/(\d+@chatroom)/);
+  if (room) return room[1];
+  const marked = raw.match(/(?:^|:)(?:group|user):(.+)$/);
+  if (marked) return marked[1].trim();
+  return raw.trim();
+}
+
+/** 后续回合往往只带着房间号。先对上进站时记下的路线；纯微信群号没记下就按 golem。 */
+export function resolveOutboundRoute(
+  to: string,
+  targets: Iterable<[string, XbotReplyTarget]> = [],
+  accountId = '',
+): XbotRoute | undefined {
+  const key = to.trim();
+  if (!key) return undefined;
+  const wantAccount = accountId.trim() ? normalizeAccountId(accountId) : '';
+  const sameAccount = (target: XbotReplyTarget) =>
+    !wantAccount || normalizeAccountId(target.accountId) === wantAccount;
+  for (const [sessionKey, target] of targets) {
+    if (!sameAccount(target)) continue;
+    if (sessionKey === key || target.to === key) return target.route;
+  }
+  const bare = deliveryId(key);
+  for (const [, target] of targets) {
+    if (!sameAccount(target)) continue;
+    const route = target.route;
+    if (route.groupId === bare || route.userId === bare || route.to === bare || target.to === bare) {
+      return route;
+    }
+  }
+  const parsed = parseExplicitTarget(key);
+  if (parsed?.route.platform) return parsed.route;
+  const room = key.match(/(\d+@chatroom)/)?.[1];
+  if (room) return { kind: 'group', platform: 'golem', to: room, groupId: room };
+  return undefined;
+}
+
 function resolveRoute(to: string, route?: XbotRoute): XbotRoute {
+  if (route?.platform) return route;
+  const resolved = resolveOutboundRoute(to);
+  if (resolved?.platform) return resolved;
   if (route) return route;
   const parsed = parseExplicitTarget(to);
   if (!parsed?.route) throw new Error(`invalid target: ${to}`);
